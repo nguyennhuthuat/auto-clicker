@@ -1,0 +1,10 @@
+[project]
+name = "auto-clicker"
+version = "1.0.0"
+description = "Auto-Clicker thông minh với di chuyển chuột tự nhiên, lưu vị trí, đếm giờ và lặp liên tục"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+auto-clicker = "auto_clicker.__main__:main"
