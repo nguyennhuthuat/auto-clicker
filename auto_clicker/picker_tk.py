@@ -17,7 +17,7 @@ import sys
 import threading
 from collections.abc import Callable
 
-from .input_backend import enable_windows_dpi_awareness
+from .input_backend import enable_windows_dpi_awareness, get_cursor_position
 from .models import SavedPoint, ScreenGeometry
 
 MIN_REGION_PX = 10
@@ -129,6 +129,8 @@ class PickerOverlay:
             layer.withdraw()
             self._setup_window(layer)
             layer.transient(self.root)
+            # Any other color here would cover the screen until the canvas is painted.
+            layer.configure(background=KEY_COLOR)
             layer.attributes("-transparentcolor", KEY_COLOR)
             windows.append(layer)
         else:
@@ -156,8 +158,18 @@ class PickerOverlay:
         self.root.update_idletasks()
         self.root.focus_force()
 
-        self._cursor = self.root.winfo_pointerxy()
+        self._cursor = self._pointer()
         self._draw()
+
+    def _pointer(self, event=None) -> tuple[float, float]:
+        """Global pointer position.
+
+        On Windows this asks the same API as F7, whatever Tk makes of display scaling.
+        """
+        position = get_cursor_position() if sys.platform == "win32" else None
+        if position is not None:
+            return position
+        return self.root.winfo_pointerxy() if event is None else (event.x_root, event.y_root)
 
     def _setup_window(self, window) -> None:
         screen = self._screen
@@ -184,27 +196,27 @@ class PickerOverlay:
     # Input
     # ------------------------------------------------------------------
     def _on_motion(self, event) -> None:
-        self._cursor = (event.x_root, event.y_root)
+        self._cursor = self._pointer(event)
         if not self._redraw_pending:
             self._redraw_pending = True
             self.root.after_idle(self._draw)
 
     def _on_press(self, event) -> None:
-        self._cursor = (event.x_root, event.y_root)
+        self._cursor = self._pointer(event)
         if self._session.press(*self._cursor, keep_open=bool(event.state & self._shift)):
             self.close()
         else:
             self._draw()
 
     def _on_release(self, event) -> None:
-        self._cursor = (event.x_root, event.y_root)
+        self._cursor = self._pointer(event)
         if self._session.release(*self._cursor):
             self.close()
         else:
             self._draw()
 
     def _on_confirm(self, _event) -> None:
-        if self._session.confirm(*self.root.winfo_pointerxy()):
+        if self._session.confirm(*self._pointer()):
             self.close()
 
     # ------------------------------------------------------------------

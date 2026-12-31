@@ -11,7 +11,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
 
-from .input_backend import detect_screen_geometry_fallback, get_cursor_position
+from .input_backend import (
+    detect_macos_screen_geometry,
+    detect_screen_geometry_fallback,
+    detect_win32_screen_geometry,
+    get_cursor_position,
+)
 from .models import SavedPoint, ScreenGeometry
 
 PICKER_MODES = ("point", "quick_capture", "region")
@@ -48,6 +53,10 @@ class ScreenPicker(ABC):
     @abstractmethod
     def close(self) -> None:
         """Dismiss the active picker, if any."""
+
+    def current_screen(self) -> ScreenGeometry | None:
+        """Desktop bounds right now, or None if finding out would delay the picker."""
+        return None
 
 
 LINUX_OVERLAY = "auto_clicker.ui.overlay_cli"
@@ -200,6 +209,14 @@ class TkSubprocessPicker(SubprocessPicker):
     def __init__(self, platform: str | None = None) -> None:
         super().__init__()
         self._platform = platform or sys.platform
+
+    def current_screen(self) -> ScreenGeometry | None:
+        try:
+            if self._platform == "win32":
+                return detect_win32_screen_geometry()
+            return detect_macos_screen_geometry()
+        except Exception:
+            return None
 
     def open(
         self,

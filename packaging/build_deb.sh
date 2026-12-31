@@ -80,6 +80,7 @@ Priority: optional
 Architecture: all
 Installed-Size: $(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)
 Depends: python3 (>= 3.10), python3-evdev, python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-webkit2-4.1, gir1.2-gtk-4.0 (>= 4.12), gir1.2-adw-1
+Recommends: xwayland
 Maintainer: nguyennhuthuat <nguyennhuthuat@users.noreply.github.com>
 Homepage: https://github.com/nguyennhuthuat/auto-clicker
 Description: Auto-Clicker với di chuyển chuột tự nhiên

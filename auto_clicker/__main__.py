@@ -48,14 +48,16 @@ def run_internal_picker(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["--internal-picker"]:
-        return run_internal_picker(argv[1:])
-
     if sys.platform == "win32":
+        # Before anything else: importing pywebview or Tkinter may settle for less, and
+        # Windows only accepts the first choice a process makes.
         from .input_backend import enable_windows_dpi_awareness
 
         enable_windows_dpi_awareness()
+
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--internal-picker"]:
+        return run_internal_picker(argv[1:])
 
     args = build_parser().parse_args(argv)
     if args.gtk:

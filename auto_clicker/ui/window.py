@@ -25,9 +25,9 @@ from ..models import (
     TargetMode,
     TargetRegion,
 )
+from ..picker import create_screen_picker
 from ..storage import load_config, save_config
 from .canvas import ScreenPreviewCanvas
-from .overlay import ScreenPickerOverlay
 from .styles import APP_CSS
 
 TARGET_MODES: list[tuple[TargetMode, str]] = [
@@ -120,7 +120,7 @@ class AutoClickerWindow(Adw.ApplicationWindow):
         self._save_timer_id: int | None = None
         self._delayed_capture_id: int | None = None
         self._delayed_capture_left = 0
-        self._active_overlay: ScreenPickerOverlay | None = None
+        self._picker = create_screen_picker()
         self._last_hotkey_ts: dict[str, float] = {}
         self._telemetry = EngineTelemetry()
         self._last_progress_frac: float = -1.0
@@ -1213,29 +1213,37 @@ class AutoClickerWindow(Adw.ApplicationWindow):
     # Screen Picker Overlay & Delayed Capture
     # ------------------------------------------------------------------
     def _open_overlay(self, mode: str) -> None:
-        if self._active_overlay is not None:
+        if self._picker.is_active:
             return
         if self._engine.is_running():
             self._show_toast("Hãy dừng vòng lặp trước khi chọn vị trí mới")
             return
 
-        overlay = ScreenPickerOverlay(
-            parent=self,
-            screen=self._screen,
-            existing_points=self._config.saved_points,
-            mode=mode,
-            on_point_picked=lambda x, y: self._add_saved_point(
-                x, y, "F7" if mode == "quick_capture" else "màn hình"
-            ),
-            on_region_picked=self._on_region_picked,
-            on_closed=self._on_overlay_closed,
-        )
-        self._active_overlay = overlay
-        overlay.launch()
+        # Runs in its own process: this one is a Wayland client, and GNOME paints black
+        # behind fullscreen Wayland windows (see overlay_cli).
+        source = "F7" if mode == "quick_capture" else "màn hình"
 
-    def _on_overlay_closed(self) -> bool:
-        self._active_overlay = None
-        return False
+        def in_main_loop(callback, *args) -> None:  # picker callbacks come from a thread
+            def run() -> bool:
+                callback(*args)
+                return False
+
+            GLib.idle_add(run)
+
+        opened = self._picker.open(
+            mode,
+            self._screen,
+            list(self._config.saved_points),
+            on_point=lambda x, y: in_main_loop(self._add_saved_point, x, y, source),
+            on_region=lambda *region: in_main_loop(self._on_region_picked, *region),
+            on_closed=lambda error: in_main_loop(self._on_picker_closed, error),
+        )
+        if not opened:
+            self._show_toast("Không mở được lớp chọn vị trí trên màn hình.")
+
+    def _on_picker_closed(self, error: str | None) -> None:
+        if error:
+            self._show_toast(error)
 
     def _on_region_picked(self, x1: int, y1: int, x2: int, y2: int) -> None:
         self._config.movement.region = TargetRegion(x1=x1, y1=y1, x2=x2, y2=y2)
@@ -1572,9 +1580,7 @@ class AutoClickerWindow(Adw.ApplicationWindow):
         if self._save_timer_id is not None:
             GLib.source_remove(self._save_timer_id)
             self._save_timer_id = None
-        if self._active_overlay is not None:
-            self._active_overlay.close()
-            self._active_overlay = None
+        self._picker.close()
 
         self._read_config_from_ui()
         self._flush_save()
