@@ -685,6 +685,12 @@ class AutoClickerController:
             if self._picker.is_active:
                 return self._fail("Đang mở lớp chọn vị trí.", "busy", toast=False)
             self._cancel_delayed_capture()
+            # A monitor may have been plugged in or rescaled since the app started. Old
+            # bounds would clamp a point on it to somewhere else.
+            screen = self._picker.current_screen()
+            if screen is not None and screen != self._screen:
+                self._screen = screen
+                self._engine.backend.update_screen(screen)
             source = "F7" if mode == "quick_capture" else "màn hình"
             opened = self._picker.open(
                 mode,

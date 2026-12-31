@@ -11,6 +11,8 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Any
 
@@ -211,12 +213,19 @@ class UInputAbsBackend(MouseBackend):
             time.sleep(remaining)
 
     def _logical_to_abs(self, x: float, y: float) -> tuple[int, int]:
+        """Inverse of libinput's ``value * size / (ABS_MAX + 1)``.
+
+        Rounding up keeps the result from landing a hair before the requested pixel.
+        """
         cx, cy = self._screen.clamp(x, y)
-        denom_x = max(1.0, float(self._screen.width - 1))
-        denom_y = max(1.0, float(self._screen.height - 1))
-        nx = max(0.0, min(1.0, (cx - self._screen.x) / denom_x))
-        ny = max(0.0, min(1.0, (cy - self._screen.y) / denom_y))
-        return int(round(nx * self.ABS_MAX)), int(round(ny * self.ABS_MAX))
+
+        def scale(offset: float, size: int) -> int:
+            return min(self.ABS_MAX, math.ceil(offset * (self.ABS_MAX + 1) / size))
+
+        return (
+            scale(cx - self._screen.x, self._screen.width),
+            scale(cy - self._screen.y, self._screen.height),
+        )
 
     def move_to(self, x: float, y: float) -> None:
         self._ensure_ready()
@@ -437,18 +446,47 @@ def enable_windows_dpi_awareness() -> bool:
         return False
 
 
+@contextmanager
+def win32_physical_pixels(user32: Any) -> Iterator[None]:
+    """Make Windows answer the calling thread in physical pixels.
+
+    The process-wide setting is refused when something else already chose one. The app
+    would then see scaled coordinates while the picker process sees physical ones.
+    """
+    try:
+        set_context = user32.SetThreadDpiAwarenessContext  # Windows 10 1607+
+    except AttributeError:
+        yield
+        return
+    set_context.argtypes = [ctypes.c_void_p]
+    set_context.restype = ctypes.c_void_p
+    previous = set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    try:
+        yield
+    finally:
+        if previous:
+            set_context(previous)
+
+
 def detect_win32_screen_geometry() -> ScreenGeometry:
     """Bounds of the virtual desktop, which spans every monitor.
 
     The origin is negative when a monitor sits left of or above the primary one.
     """
-    metric = load_user32().GetSystemMetrics
-    width, height = metric(SM_CXVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN)
+    user32 = load_user32()
+    with win32_physical_pixels(user32):
+        x, y, width, height = (
+            user32.GetSystemMetrics(index)
+            for index in (
+                SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
+                SM_CXVIRTUALSCREEN,
+                SM_CYVIRTUALSCREEN,
+            )
+        )
     if width <= 0 or height <= 0:
         raise RuntimeError("Windows không trả về kích thước màn hình")
-    return ScreenGeometry(
-        x=metric(SM_XVIRTUALSCREEN), y=metric(SM_YVIRTUALSCREEN), width=width, height=height
-    )
+    return ScreenGeometry(x=x, y=y, width=width, height=height)
 
 
 def map_logical_to_win32_abs(x: float, y: float, screen: ScreenGeometry) -> tuple[int, int]:
@@ -471,7 +509,10 @@ def map_logical_to_win32_abs(x: float, y: float, screen: ScreenGeometry) -> tupl
 
 def win32_cursor_position() -> tuple[float, float]:
     point = POINT()
-    if not load_user32().GetCursorPos(ctypes.byref(point)):
+    user32 = load_user32()
+    with win32_physical_pixels(user32):
+        ok = user32.GetCursorPos(ctypes.byref(point))
+    if not ok:
         raise RuntimeError("Windows không cho đọc vị trí chuột lúc này")
     return float(point.x), float(point.y)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable
 
 import gi
@@ -13,14 +14,36 @@ from gi.repository import Gdk, GLib, Gtk
 from ..models import SavedPoint, ScreenGeometry
 
 
+# GNOME animates new Wayland windows open. A pointer event sent meanwhile is measured
+# against the still scaled-down window, and no corrected one follows.
+WAYLAND_SETTLE_SEC = 0.4
+
+Rect = tuple[float, float, float, float]  # x, y, width, height
+
+
+def monitor_rect(monitor: Gdk.Monitor) -> Rect:
+    geo = monitor.get_geometry()
+    return geo.x, geo.y, geo.width, geo.height
+
+
+def bounding_rect(rects: list[Rect]) -> Rect:
+    left, top = min(r[0] for r in rects), min(r[1] for r in rects)
+    right, bottom = max(r[0] + r[2] for r in rects), max(r[1] + r[3] for r in rects)
+    return left, top, right - left, bottom - top
+
+
 class ScreenPickerOverlay(Gtk.Window):
-    """Fullscreen transparent GTK4 overlay for accurate Wayland coordinate capture.
+    """Fullscreen transparent GTK4 overlay for picking coordinates on one monitor.
+
+    Run it on GDK's X11 backend (see ``overlay_cli``). As a Wayland client it still
+    reports correct coordinates, but GNOME paints solid black behind it, because
+    xdg-shell forbids showing other windows below a fullscreen one.
 
     Modes:
     - 'point': Interactive crosshair picker (click to add, Shift+Click for multi-pick, Esc to close).
     - 'quick_capture': Nearly invisible fullscreen capture triggered by F7 or 3s timer;
-      captures immediately on the first Wayland wl_pointer enter/motion event, falling
-      back to visible crosshair mode if Wayland hasn't emitted enter within 350ms.
+      captures on the first trustworthy pointer event (see ``_is_settled``), falling
+      back to visible crosshair mode if there is none shortly after opening.
     - 'region': Drag rectangle to select a custom random target zone.
     """
 
@@ -33,8 +56,12 @@ class ScreenPickerOverlay(Gtk.Window):
         on_point_picked: Callable[[int, int], None] | None = None,
         on_region_picked: Callable[[int, int, int, int], None] | None = None,
         on_closed: Callable[[], None] | None = None,
+        monitor: Gdk.Monitor | None = None,
     ) -> None:
         super().__init__()
+        self._target_monitor = monitor
+        self._is_wayland = "Wayland" in self.get_display().__gtype__.name
+        self._mapped_at: float | None = None
         self._screen = screen
         self._existing_points = list(existing_points)
         self._mode = mode
@@ -71,6 +98,7 @@ class ScreenPickerOverlay(Gtk.Window):
         motion = Gtk.EventControllerMotion()
         motion.connect("enter", self._on_pointer_enter_or_move)
         motion.connect("motion", self._on_pointer_enter_or_move)
+        motion.connect("leave", self._on_pointer_leave)
         self._area.add_controller(motion)
 
         click = Gtk.GestureClick()
@@ -84,14 +112,35 @@ class ScreenPickerOverlay(Gtk.Window):
         key_ctrl.connect("key-released", self._on_key_released)
         self.add_controller(key_ctrl)
 
+        self.connect("map", self._on_map)
         self.connect("close-request", self._on_close_request)
 
     def launch(self) -> None:
-        self.fullscreen()
+        if self._target_monitor is not None:
+            self.fullscreen_on_monitor(self._target_monitor)
+        else:
+            self.fullscreen()
         self.present()
         if self._mode == "quick_capture":
-            # If Wayland doesn't emit pointer enter within 350ms, show visible crosshair HUD
-            self._fallback_timer_id = GLib.timeout_add(350, self._promote_quick_capture_to_visible)
+            # Without a usable pointer event by then, show the visible crosshair HUD
+            self._fallback_timer_id = GLib.timeout_add(500, self._promote_quick_capture_to_visible)
+
+    def show_point(self, x: int, y: int) -> None:
+        """Mark a point that was picked on another monitor's overlay."""
+        self._existing_points.append(SavedPoint(x=x, y=y))
+        self._area.queue_draw()
+
+    def _on_map(self, _win: Gtk.Window) -> None:
+        self._mapped_at = time.monotonic()
+
+    def _is_settled(self) -> bool:
+        """Whether window-local pointer coordinates can be trusted yet."""
+        if self._mapped_at is None or not self.is_fullscreen():
+            return False
+        _x, _y, width, height = self._monitor_rect()
+        if self._area.get_width() < width or self._area.get_height() < height:
+            return False
+        return not self._is_wayland or time.monotonic() - self._mapped_at >= WAYLAND_SETTLE_SEC
 
     def _promote_quick_capture_to_visible(self) -> bool:
         self._fallback_timer_id = None
@@ -118,15 +167,46 @@ class ScreenPickerOverlay(Gtk.Window):
             GLib.idle_add(cb)
         return False
 
+    def _monitor_rect(self) -> Rect:
+        """The monitor this window is really on; the compositor has the last word on that."""
+        surface = self.get_surface()
+        monitor = self.get_display().get_monitor_at_surface(surface) if surface else None
+        monitor = monitor or self._target_monitor
+        return monitor_rect(monitor) if monitor is not None else self._desktop_rect()
+
+    def _desktop_rect(self) -> Rect:
+        rects = [monitor_rect(monitor) for monitor in self.get_display().get_monitors()]
+        screen = self._screen
+        return bounding_rect(rects) if rects else (screen.x, screen.y, screen.width, screen.height)
+
     def _to_screen_coords(self, lx: float, ly: float) -> tuple[int, int]:
-        sx = int(round(self._screen.x + lx))
-        sy = int(round(self._screen.y + ly))
-        cx, cy = self._screen.clamp(sx, sy)
+        # X11 may count in other units than the logical ones used everywhere else.
+        mx, my, _w, _h = self._monitor_rect()
+        dx, dy, dw, dh = self._desktop_rect()
+        cx, cy = self._screen.clamp(
+            self._screen.x + (mx + lx - dx) * self._screen.width / dw,
+            self._screen.y + (my + ly - dy) * self._screen.height / dh,
+        )
         return int(round(cx)), int(round(cy))
+
+    def _to_local_coords(self, sx: float, sy: float) -> tuple[float, float]:
+        mx, my, _w, _h = self._monitor_rect()
+        dx, dy, dw, dh = self._desktop_rect()
+        return (
+            (sx - self._screen.x) * dw / self._screen.width + dx - mx,
+            (sy - self._screen.y) * dh / self._screen.height + dy - my,
+        )
+
+    def _on_pointer_leave(self, _ctrl: Gtk.EventControllerMotion) -> None:
+        if self._drag_start is None:
+            self._cursor_x = self._cursor_y = None
+            self._area.queue_draw()
 
     def _on_pointer_enter_or_move(
         self, _ctrl: Gtk.EventControllerMotion, x: float, y: float
     ) -> None:
+        if not self._is_settled():
+            return
         self._cursor_x = x
         self._cursor_y = y
 
@@ -150,7 +230,7 @@ class ScreenPickerOverlay(Gtk.Window):
         if btn == 3:  # Right click cancels
             self._finish_close()
             return
-        if btn != 1:
+        if btn != 1 or not self._is_settled():
             return
 
         state = gesture.get_current_event_state()
@@ -226,8 +306,7 @@ class ScreenPickerOverlay(Gtk.Window):
 
         # Draw existing saved points right on screen for visual alignment
         for idx, pt in enumerate(self._existing_points):
-            lx = pt.x - self._screen.x
-            ly = pt.y - self._screen.y
+            lx, ly = self._to_local_coords(pt.x, pt.y)
             cr.set_source_rgba(0.06, 0.72, 0.51, 0.25)
             cr.arc(lx, ly, 16.0, 0, 2 * math.pi)
             cr.fill()

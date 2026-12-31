@@ -10,6 +10,10 @@ GTK4, so the overlay runs here and reports newline-delimited JSON on stdout:
 main process can use the same coordinate space as the overlay without GTK4:
 
     {"type": "geometry", "x": 0, "y": 0, "width": 1536, "height": 960, "scale": 2.0}
+
+The overlay is an X11 client even on Wayland (through XWayland). GNOME paints solid
+black behind fullscreen Wayland windows, and animates them open while reporting pointer
+positions relative to the half-grown window. Neither happens to X11 windows.
 """
 
 from __future__ import annotations
@@ -20,6 +24,10 @@ import os
 import sys
 
 from ..models import SavedPoint, ScreenGeometry
+
+
+# Tried in order. Wayland is the last resort for systems without XWayland.
+OVERLAY_GDK_BACKENDS = "x11,wayland"
 
 
 def emit(event: dict) -> None:
@@ -88,25 +96,39 @@ def run_overlay(args: argparse.Namespace) -> int:
         flags=Gio.ApplicationFlags.NON_UNIQUE,
     )
 
+    overlays: list[ScreenPickerOverlay] = []
+
+    def on_point(source: int, x: int, y: int) -> None:
+        emit({"type": "point", "x": x, "y": y})
+        for i, overlay in enumerate(overlays):
+            if i != source:
+                overlay.show_point(x, y)
+
     def on_activate(_app: Adw.Application) -> None:
         provider = Gtk.CssProvider()
         provider.load_from_string(APP_CSS)
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
         )
-        overlay = ScreenPickerOverlay(
-            parent=None,
-            screen=screen,
-            existing_points=parse_points(args.points_json),
-            mode=args.mode,
-            on_point_picked=lambda x, y: emit({"type": "point", "x": x, "y": y}),
-            on_region_picked=lambda x1, y1, x2, y2: emit(
-                {"type": "region", "x1": x1, "y1": y1, "x2": x2, "y2": y2}
-            ),
-            on_closed=app.quit,
-        )
-        overlay.set_application(app)
-        overlay.launch()
+        # A fullscreen window covers a single monitor, so each one needs its own.
+        monitors = list(Gdk.Display.get_default().get_monitors())
+        for i, monitor in enumerate(monitors if len(monitors) > 1 else [None]):
+            overlay = ScreenPickerOverlay(
+                parent=None,
+                screen=screen,
+                existing_points=parse_points(args.points_json),
+                mode=args.mode,
+                on_point_picked=lambda x, y, source=i: on_point(source, x, y),
+                on_region_picked=lambda x1, y1, x2, y2: emit(
+                    {"type": "region", "x1": x1, "y1": y1, "x2": x2, "y2": y2}
+                ),
+                on_closed=app.quit,
+                monitor=monitor,
+            )
+            overlay.set_application(app)
+            overlays.append(overlay)
+        for overlay in overlays:
+            overlay.launch()
 
     app.connect("activate", on_activate)
     return app.run([])
@@ -117,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.mode == "geometry":
         return print_geometry()
+    os.environ["GDK_BACKEND"] = OVERLAY_GDK_BACKENDS  # read when GTK is first imported
     return run_overlay(args)
 
 

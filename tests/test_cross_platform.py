@@ -31,6 +31,7 @@ from auto_clicker.input_backend import (
     CGPoint,
     CGRect,
     MacOSBackend,
+    UInputAbsBackend,
     Win32Backend,
     available_backends_for_platform,
     create_backend,
@@ -261,6 +262,150 @@ class TestWin32Backend(FakeOSTestCase):
             self.assertTrue(input_backend.enable_windows_dpi_awareness())
         with mock.patch.object(input_backend, "load_user32", side_effect=OSError):
             self.assertFalse(input_backend.enable_windows_dpi_awareness())
+
+
+class TestWindowsCoordinateConsistency(FakeOSTestCase):
+    """F7, the picker and SendInput must all count in physical pixels."""
+
+    def test_dpi_awareness_comes_first(self) -> None:
+        from auto_clicker.webui import launcher
+
+        for argv, target, name in (
+            (["--no-window"], launcher, "launch_webui"),
+            (["--internal-picker", "--mode", "point"], picker_tk, "main"),
+        ):
+            order: list[str] = []
+            with (
+                self.subTest(argv),
+                mock.patch.object(cli.sys, "platform", "win32"),
+                mock.patch.object(
+                    input_backend, "enable_windows_dpi_awareness", lambda: order.append("dpi")
+                ),
+                mock.patch.object(target, name, lambda *a, **k: order.append(name) or 0),
+            ):
+                self.assertEqual(cli.main(argv), 0)
+            self.assertEqual(order, ["dpi", name])
+
+    def test_entry_points_import_no_ui_toolkit_before_main(self) -> None:
+        script = (
+            "import runpy, sys; runpy.run_path(sys.argv[1], run_name='launch');"
+            "print([m for m in ('tkinter', 'webview', 'auto_clicker.webui',"
+            " 'auto_clicker.picker') if m in sys.modules])"
+        )
+        for entry in ("packaging/launch.py", "auto_clicker/__main__.py"):
+            with self.subTest(entry):
+                out = subprocess.run(
+                    [sys.executable, "-c", script, str(ROOT / entry)],
+                    env={**os.environ, "PYTHONPATH": str(ROOT)},
+                    capture_output=True, text=True, timeout=30, check=True,
+                ).stdout  # fmt: skip
+                self.assertEqual(out.strip(), "[]")
+
+    def test_physical_pixels_even_if_the_process_is_dpi_virtualized(self) -> None:
+        fake = self.use_windows(width=1920, height=1080)
+        physical = {"aware": False}
+
+        def set_context(context):
+            previous, physical["aware"] = physical["aware"], context == -4
+            return -4 if previous else -1
+
+        def metrics(index, original=fake.GetSystemMetrics):
+            return original(index) if physical["aware"] else int(original(index) / 1.5)
+
+        def cursor(ref):
+            scale = 1 if physical["aware"] else 1.5
+            ref._obj.x, ref._obj.y = (int(v / scale) for v in fake.cursor)
+            return 1
+
+        fake.SetThreadDpiAwarenessContext = mock.Mock(side_effect=set_context)
+        fake.GetSystemMetrics, fake.GetCursorPos = metrics, cursor
+        fake.cursor = (1500, 900)
+        self.assertEqual(input_backend.get_cursor_position("win32"), (1500.0, 900.0))
+        self.assertEqual(detect_screen_geometry_fallback("win32").width, 1920)
+        self.assertFalse(physical["aware"], "the thread's own setting is restored")
+
+    def tk_overlay(self, mode: str, events: list) -> tuple:
+        """PickerOverlay's Windows branch on a fake Tk."""
+        tk = mock.MagicMock()
+        root, layer, canvas = tk.Tk.return_value, tk.Toplevel.return_value, tk.Canvas.return_value
+        root.tk.call.return_value = "win32"
+        root.winfo_screenwidth.return_value = 1920
+        canvas.bbox.return_value = (0, 0, 10, 10)
+        session = picker_tk.PickerSession(
+            mode, ScreenGeometry(-2560, 0, 4480, 1440), [], events.append
+        )
+        with mock.patch.dict(sys.modules, {"tkinter": tk}):
+            return picker_tk.PickerOverlay(session), root, layer
+
+    def test_picker_reports_what_f7_would(self) -> None:
+        fake = self.use_windows(x=-2560, width=4480, height=1440)
+        wrong = mock.Mock(x_root=7, y_root=7, state=0)  # as if Tk scaled them
+        with mock.patch.object(sys, "platform", "win32"):
+            events: list = []
+            overlay, root, _ = self.tk_overlay("point", events)
+            fake.cursor = (-2000, 1300)
+            overlay._on_press(wrong)
+            root.destroy.assert_called_once()
+            overlay._on_confirm(wrong)
+            f7: list = []
+            picker.TkSubprocessPicker("win32").open(
+                "quick_capture", ScreenGeometry(), [], lambda *p: f7.append(p), None, mock.Mock()
+            )
+            self.assertEqual([(e["x"], e["y"]) for e in events], [*f7, *f7])
+
+            backend = Win32Backend(detect_screen_geometry_fallback("win32"))
+            fake.cursor = (0, 0)
+            backend.move_to(*f7[0])
+            self.assertEqual(fake.cursor, (-2000, 1300))
+
+            events.clear()
+            overlay, _, _ = self.tk_overlay("region", events)
+            fake.cursor = (-100, 200)
+            overlay._on_press(wrong)
+            fake.cursor = (300, 50)
+            overlay._on_motion(wrong)
+            overlay._on_release(wrong)
+            self.assertEqual(
+                events, [{"type": "region", "x1": -100, "y1": 50, "x2": 300, "y2": 200}]
+            )
+
+    def test_drawing_layer_is_never_opaque(self) -> None:
+        self.use_windows()
+        with mock.patch.object(sys, "platform", "win32"):
+            _, root, layer = self.tk_overlay("point", [])
+        root.attributes.assert_any_call("-alpha", 0.22)
+        layer.attributes.assert_any_call("-transparentcolor", picker_tk.KEY_COLOR)
+        self.assertEqual(
+            layer.configure.call_args.kwargs["background"], picker_tk.KEY_COLOR,
+            "any other color would hide the desktop until the canvas is painted",
+        )  # fmt: skip
+        names = [call[0] for call in layer.mock_calls]
+        self.assertGreater(
+            names.index("deiconify"), len(names) - 1 - names[::-1].index("configure")
+        )
+
+
+class TestUInputMapping(unittest.TestCase):
+    def test_every_logical_pixel_survives_the_round_trip(self) -> None:
+        """libinput turns the value back into ``value * size / 65536`` logical pixels."""
+        for screen in (
+            ScreenGeometry(0, 0, 1536, 960, scale=2.0),
+            ScreenGeometry(0, 0, 1920, 1080),
+            ScreenGeometry(100, 50, 5376, 1440),
+        ):
+            backend = object.__new__(UInputAbsBackend)  # without creating a real device
+            backend._screen = screen
+            for i in range(screen.width):
+                x, y = screen.x + i, screen.y + i % screen.height
+                ax, ay = backend._logical_to_abs(x, y)
+                self.assertLessEqual(max(ax, ay), 65535)
+                back = (
+                    screen.x + ax * screen.width / 65536,
+                    screen.y + ay * screen.height / 65536,
+                )
+                for got, wanted in zip(back, (x, y), strict=True):
+                    self.assertGreaterEqual(got, wanted)
+                    self.assertLess(got - wanted, 0.1)
 
 
 class TestMacOSBackend(FakeOSTestCase):
@@ -507,16 +652,23 @@ class TestHotkeys(FakeOSTestCase):
 # Shift+click then click in point mode; a drag in region mode. Either must end the overlay.
 TK_INPUT_SCRIPT = """
 import sys
+from auto_clicker import picker_tk
 from auto_clicker.models import ScreenGeometry
 from auto_clicker.picker_tk import PickerOverlay, PickerSession
 
 mode = sys.argv[1]
+cursor = [0.0, 0.0]
+if sys.platform == "win32":
+    # event_generate does not move the OS pointer, which PickerOverlay reads on Windows.
+    picker_tk.get_cursor_position = lambda: (cursor[0], cursor[1])
+
 closed = []
 overlay = PickerOverlay(PickerSession(mode, ScreenGeometry(0, 0, 640, 480), []))
 overlay.root.bind("<Destroy>", closed.append)
 overlay.root.update()
 
 def fire(kind, x, y, **extra):
+    cursor[0], cursor[1] = float(x), float(y)
     overlay._canvas.event_generate(kind, x=x, y=y, rootx=x, rooty=y, **extra)
     overlay.root.update_idletasks()
 
@@ -719,6 +871,13 @@ class TestControllerIntegration(FakeOSTestCase):
         state = ctl.open_picker("quick_capture")
         self.assertEqual(state["config"]["saved_points"][0]["x"], 321)
         self.assertFalse(state["picker_active"])
+
+        # A monitor plugged in on the left after startup is not clamped away.
+        fake.metrics.update({76: -1280, 78: 3200})
+        fake.cursor = (-700, 400)
+        state = ctl.open_picker("quick_capture")
+        self.assertEqual(state["config"]["saved_points"][1]["x"], -700)
+        self.assertEqual((state["screen"]["x"], state["screen"]["width"]), (-1280, 3200))
 
         # The user moved the mouse since then. That must not trip the fail-safe on start.
         ctl.update_config({"failsafe_on_manual_move": True})
