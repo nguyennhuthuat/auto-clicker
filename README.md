@@ -1,6 +1,6 @@
 # AUTO-CLICKER
 
-Công cụ Auto-Clicker giao diện hiện đại (GTK4 / Libadwaita) hỗ trợ **Linux Wayland & X11**, tích hợp đầy đủ các tính năng từ di chuyển chuột tự nhiên, lưu nhiều tọa độ, click chuột trái, đếm giờ trực quan đến vòng lặp liên tục an toàn.
+Công cụ Auto-Clicker giao diện hiện đại (Web UI chạy cục bộ trong cửa sổ riêng, không cần Internet) hỗ trợ **Linux Wayland & X11**, tích hợp đầy đủ các tính năng từ di chuyển chuột tự nhiên, lưu nhiều tọa độ, click chuột trái, đếm giờ trực quan đến vòng lặp liên tục an toàn.
 
 ## Chức năng chính
 
@@ -33,8 +33,9 @@ Công cụ Auto-Clicker giao diện hiện đại (GTK4 / Libadwaita) hỗ trợ
 - Bảng đồng hồ thời gian thực hiển thị **Đếm ngược vòng tiếp theo**, **Tổng thời gian đã chạy**, **Số vòng / Số click** và thanh tiến độ.
 
 ### 5. Giao diện dễ sử dụng & An toàn
-- Giao diện GTK4 + Libadwaita tối giản, sắc nét trên màn hình HiDPI/Wayland.
-- **Bản đồ màn hình trực tiếp**: Hiển thị các điểm đã lưu, vùng bán kính ngẫu nhiên, quỹ đạo cong Bezier và hiệu ứng sóng mỗi lần click.
+- Ba tab gọn gàng: **Vị trí**, **Cài đặt** (hằng ngày) và **Nâng cao**; có giao diện tối/sáng.
+- **3 mẫu cài nhanh**: **Tự nhiên**, **Click nhanh** và **Giữ máy hoạt động**.
+- **Bản đồ màn hình trực tiếp**: Hiển thị các điểm đã lưu, vùng bán kính ngẫu nhiên, quỹ đạo cong Bezier và hiệu ứng sóng mỗi lần click. Click để thêm điểm, kéo ghim để dời điểm.
 - **Chế độ Mô phỏng (Dry-Run)** ngay trên thanh tiêu đề để chạy thử toàn bộ vòng lặp an toàn trước khi cho click thật.
 - **Fail-safe (tùy chọn)**: Tự dừng ngay khi phát hiện bạn di chuột hoặc touchpad thật.
 
@@ -48,7 +49,7 @@ Công cụ Auto-Clicker giao diện hiện đại (GTK4 / Libadwaita) hỗ trợ
 
 ## Cách chạy
 
-Không cần cài thêm gói Python ngoài nếu hệ thống Ubuntu/GNOME đã có sẵn GTK4 (`python3-gi`), `libadwaita` và `python3-evdev`.
+Không cần cài thêm gói Python ngoài nếu hệ thống Ubuntu/GNOME đã có sẵn `python3-gi`, WebKit2GTK 4.1 (`gir1.2-webkit2-4.1`), GTK4, `libadwaita` và `python3-evdev`.
 
 ```bash
 # Chạy bằng script launcher
@@ -57,6 +58,15 @@ Không cần cài thêm gói Python ngoài nếu hệ thống Ubuntu/GNOME đã 
 # Hoặc chạy trực tiếp bằng Python
 python3 -m auto_clicker
 ```
+
+| Tùy chọn | Chức năng |
+| --- | --- |
+| `--gtk` | Mở giao diện GTK4 cũ |
+| `--browser` | Mở giao diện trong trình duyệt |
+| `--port <N>` | Dùng cổng cố định trên `127.0.0.1` (mặc định: tự chọn) |
+| `--no-window` | Chỉ chạy máy chủ cục bộ và in URL (để gỡ lỗi) |
+
+Cửa sổ được chọn theo thứ tự: `pywebview` (nếu đã cài), GTK3 + WebKit2GTK 4.1, rồi trình duyệt. Máy chủ chỉ lắng nghe trên `127.0.0.1` và yêu cầu mã truy cập ngẫu nhiên cho mỗi lần chạy.
 
 > **Lưu ý trên Linux Wayland**: Ứng dụng tự động ưu tiên backend `uinput` tuyệt đối (khi tài khoản thuộc nhóm `input` và có quyền đọc/ghi `/dev/uinput`) để di chuyển chuột chính xác 1:1 không bị sai lệch bởi gia tốc chuột, tự động dự phòng sang `ydotool` nếu cần.
 
