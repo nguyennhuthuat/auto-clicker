@@ -652,16 +652,23 @@ class TestHotkeys(FakeOSTestCase):
 # Shift+click then click in point mode; a drag in region mode. Either must end the overlay.
 TK_INPUT_SCRIPT = """
 import sys
+from auto_clicker import picker_tk
 from auto_clicker.models import ScreenGeometry
 from auto_clicker.picker_tk import PickerOverlay, PickerSession
 
 mode = sys.argv[1]
+cursor = [0.0, 0.0]
+if sys.platform == "win32":
+    # event_generate does not move the OS pointer, which PickerOverlay reads on Windows.
+    picker_tk.get_cursor_position = lambda: (cursor[0], cursor[1])
+
 closed = []
 overlay = PickerOverlay(PickerSession(mode, ScreenGeometry(0, 0, 640, 480), []))
 overlay.root.bind("<Destroy>", closed.append)
 overlay.root.update()
 
 def fire(kind, x, y, **extra):
+    cursor[0], cursor[1] = float(x), float(y)
     overlay._canvas.event_generate(kind, x=x, y=y, rootx=x, rooty=y, **extra)
     overlay.root.update_idletasks()
 
