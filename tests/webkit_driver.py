@@ -63,6 +63,10 @@ SCENARIO = (
 const report = { overflow: {} };
 await until("connected", () => state && connected);
 report.initialStatus = $("status-text").textContent;
+report.backendChoices = [...$("backend").options].map((option) => option.value);
+renderBackendChoices(state.available_backends, "win32"); // as after importing a Windows config
+report.foreignBackend = [$("backend").options[4].value, $("backend").options[4].disabled];
+render();
 report.guideVisible = visible($("quick-guide"));
 report.pillHeightIdle = $("status-pill").offsetHeight;
 await until("page load", () => document.readyState === "complete");

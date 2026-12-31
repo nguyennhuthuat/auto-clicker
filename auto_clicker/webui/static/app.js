@@ -174,6 +174,7 @@ function render() {
   $("lock-note").hidden = !running;
   for (const element of all("[data-lock]")) element.disabled = running;
 
+  renderBackendChoices(state.available_backends, config.backend);
   renderControls(config);
   renderPoints(config.saved_points);
   renderCapture();
@@ -195,6 +196,17 @@ function render() {
     card.title = description;
   }
   map.setState(screen, config, running);
+}
+
+/* Offers only what this OS supports. A config imported from another OS may name a
+   backend that is missing here, so keep that one visible but not selectable. */
+function renderBackendChoices(choices, current) {
+  const select = $("backend");
+  const foreign = !choices.some(({ value }) => value === current);
+  const wanted = foreign ? [...choices, { value: current, label: `${current} (không hỗ trợ trên máy này)` }] : choices;
+  if (wanted.map(({ value }) => value).join() === [...select.options].map(({ value }) => value).join()) return;
+  select.replaceChildren(...wanted.map(({ value, label }) => new Option(label, value)));
+  if (foreign) select.options[select.options.length - 1].disabled = true;
 }
 
 function renderControls(config) {

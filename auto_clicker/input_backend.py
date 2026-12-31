@@ -1,21 +1,35 @@
-"""OS mouse input backends (evdev uinput EV_ABS, ydotool fallback, simulation)."""
+"""OS mouse input backends: Windows, macOS, Linux (uinput, ydotool), and simulation."""
 
 from __future__ import annotations
 
+import ctypes
+import math
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from functools import lru_cache
+from typing import Any
 
 from .models import BackendPreference, ScreenGeometry
 
 VIRTUAL_DEVICE_NAME = "auto-clicker-abs-pointer"
 
 
-def detect_screen_geometry_fallback() -> ScreenGeometry:
-    """Fallback screen detection when GDK4 display is not initialized yet."""
+def detect_screen_geometry_fallback(platform: str | None = None) -> ScreenGeometry:
+    """Desktop bounds without a UI toolkit: user32, CoreGraphics, or xrandr on Linux."""
+    platform = platform or sys.platform
+    if platform in ("win32", "darwin"):
+        try:
+            if platform == "win32":
+                return detect_win32_screen_geometry()
+            return detect_macos_screen_geometry()
+        except Exception:
+            return ScreenGeometry()
+
     # Try xrandr first (quick, non-invasive)
     xrandr = shutil.which("xrandr")
     if xrandr:
@@ -84,6 +98,17 @@ class MouseBackend(ABC):
     def set_known_position(self, x: float, y: float) -> None:
         with self._lock:
             self._last_pos = (float(x), float(y))
+
+    def get_cursor_position(self) -> tuple[float, float]:
+        """Where the pointer is now, or where it was last put if the OS cannot tell."""
+        return self.last_position()
+
+    def sync_position(self) -> None:
+        """Catch up with pointer movement the user made since the last action."""
+        try:
+            self.set_known_position(*self.get_cursor_position())
+        except Exception:
+            pass  # keep the last known position
 
     @abstractmethod
     def move_to(self, x: float, y: float) -> None:
@@ -305,12 +330,426 @@ class YdotoolBackend(MouseBackend):
                 self._button_down = False
 
 
+# ----------------------------------------------------------------------
+# Windows (user32)
+# ----------------------------------------------------------------------
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+INPUT_MOUSE = 0
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+WIN32_ABS_MAX = 65535
+
+
+# Fixed-width fields keep the Win32 layout identical on every OS, so it is testable.
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_int32),
+        ("dy", ctypes.c_int32),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT)]  # the largest member of the Win32 union
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_uint32), ("u", _INPUTUNION)]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", ctypes.c_uint32),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t),
+        ("time", ctypes.c_uint32),
+        ("pt", POINT),
+        ("lPrivate", ctypes.c_uint32),
+    ]
+
+
+def _bind(lib: Any, signatures: dict[str, tuple[list, Any]]) -> Any:
+    for name, (argtypes, restype) in signatures.items():
+        function = getattr(lib, name)
+        function.argtypes = argtypes
+        function.restype = restype
+    return lib
+
+
+@lru_cache(maxsize=1)
+def load_user32() -> Any:
+    """Load user32 with typed signatures. Raises on anything but Windows."""
+    loader = getattr(ctypes, "WinDLL", None)
+    if loader is None:
+        raise RuntimeError("user32 chỉ có trên Windows")
+    u32, handle, flag = ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int
+    return _bind(
+        loader("user32"),
+        {
+            "GetSystemMetrics": ([ctypes.c_int], ctypes.c_int),
+            "GetCursorPos": ([ctypes.POINTER(POINT)], flag),
+            "SendInput": ([u32, ctypes.POINTER(INPUT), ctypes.c_int], u32),
+            "RegisterHotKey": ([handle, ctypes.c_int, u32, u32], flag),
+            "UnregisterHotKey": ([handle, ctypes.c_int], flag),
+            "PeekMessageW": ([ctypes.POINTER(MSG), handle, u32, u32, u32], flag),
+        },
+    )
+
+
+def enable_windows_dpi_awareness() -> bool:
+    """Make this process use physical pixels, so coordinates are exact when scaled.
+
+    Must run before any window is created. Harmless to repeat, or to call on other OSes.
+    """
+    try:
+        user32 = load_user32()
+    except Exception:
+        return False
+    try:
+        set_context = user32.SetProcessDpiAwarenessContext  # Windows 10 1703+
+        set_context.argtypes = [ctypes.c_void_p]
+        set_context.restype = ctypes.c_int
+        if set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+            return True
+    except (AttributeError, OSError):
+        pass
+    try:
+        return bool(user32.SetProcessDPIAware())
+    except (AttributeError, OSError):
+        return False
+
+
+def detect_win32_screen_geometry() -> ScreenGeometry:
+    """Bounds of the virtual desktop, which spans every monitor.
+
+    The origin is negative when a monitor sits left of or above the primary one.
+    """
+    metric = load_user32().GetSystemMetrics
+    width, height = metric(SM_CXVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN)
+    if width <= 0 or height <= 0:
+        raise RuntimeError("Windows không trả về kích thước màn hình")
+    return ScreenGeometry(
+        x=metric(SM_XVIRTUALSCREEN), y=metric(SM_YVIRTUALSCREEN), width=width, height=height
+    )
+
+
+def map_logical_to_win32_abs(x: float, y: float, screen: ScreenGeometry) -> tuple[int, int]:
+    """Map a coordinate onto SendInput's 0..65535 range across the virtual desktop.
+
+    Windows converts back with ``value * size // 65536``. Rounding up here makes that
+    land on exactly the requested pixel; rounding to nearest can fall one pixel short.
+    """
+    cx, cy = screen.clamp(x, y)
+
+    def scale(offset: int, size: int) -> int:
+        span = max(1, size - 1)
+        return max(0, min(WIN32_ABS_MAX, -(-offset * WIN32_ABS_MAX // span)))
+
+    return (
+        scale(int(round(cx)) - screen.x, screen.width),
+        scale(int(round(cy)) - screen.y, screen.height),
+    )
+
+
+def win32_cursor_position() -> tuple[float, float]:
+    point = POINT()
+    if not load_user32().GetCursorPos(ctypes.byref(point)):
+        raise RuntimeError("Windows không cho đọc vị trí chuột lúc này")
+    return float(point.x), float(point.y)
+
+
+class Win32Backend(MouseBackend):
+    """Native Windows pointer control through SendInput."""
+
+    name = "win32"
+    description = "Windows Native (SendInput)"
+    preferred_hz = 90
+
+    def __init__(self, screen: ScreenGeometry) -> None:
+        super().__init__(screen)
+        self._user32 = load_user32()
+        self._button_down = False
+        self.sync_position()
+
+    def get_cursor_position(self) -> tuple[float, float]:
+        return win32_cursor_position()
+
+    def _send(self, flags: int, dx: int = 0, dy: int = 0) -> None:
+        events = (INPUT * 1)()
+        events[0].type = INPUT_MOUSE
+        events[0].mi = MOUSEINPUT(dx=dx, dy=dy, dwFlags=flags)
+        if self._user32.SendInput(1, events, ctypes.sizeof(INPUT)) != 1:
+            raise RuntimeError(
+                "Windows đang chặn điều khiển chuột (màn hình khóa hoặc hộp thoại quản trị)."
+            )
+
+    def move_to(self, x: float, y: float) -> None:
+        with self._lock:
+            cx, cy = self._screen.clamp(x, y)
+            try:
+                # Windows maps onto the current desktop, which changes when a monitor is
+                # plugged in or its resolution is switched while the app is open.
+                desktop = detect_win32_screen_geometry()
+            except RuntimeError:
+                desktop = self._screen
+            dx, dy = map_logical_to_win32_abs(cx, cy, desktop)
+            self._send(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, dx, dy)
+            self._last_pos = (cx, cy)
+
+    def left_down(self) -> None:
+        with self._lock:
+            self._send(MOUSEEVENTF_LEFTDOWN)
+            self._button_down = True
+
+    def left_up(self) -> None:
+        with self._lock:
+            self._send(MOUSEEVENTF_LEFTUP)
+            self._button_down = False
+
+    def close(self) -> None:
+        if self._button_down:
+            try:
+                self.left_up()
+            except RuntimeError:
+                pass
+
+
+# ----------------------------------------------------------------------
+# macOS (CoreGraphics)
+# ----------------------------------------------------------------------
+APPLICATION_SERVICES = (
+    "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+)
+MACOS_PERMISSION_MESSAGE = (
+    "Cần cấp quyền Trợ năng (Accessibility) cho Auto-Clicker trong "
+    "System Settings → Privacy & Security → Accessibility"
+)
+
+# Names follow Apple's headers.
+kCGHIDEventTap = 0
+kCGEventLeftMouseDown = 1
+kCGEventLeftMouseUp = 2
+kCGEventMouseMoved = 5
+kCGMouseButtonLeft = 0
+kCGMouseEventClickState = 1
+
+MAX_DISPLAYS = 32
+DOUBLE_CLICK_SEC = 0.5
+DOUBLE_CLICK_DISTANCE = 4.0
+
+
+class CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class CGRect(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("width", ctypes.c_double),
+        ("height", ctypes.c_double),
+    ]
+
+
+# (proxy, event type, event, user info) -> event
+CGEventTapCallBack = ctypes.CFUNCTYPE(
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p
+)
+
+
+class AccessibilityPermissionError(RuntimeError):
+    """macOS has not granted this app permission to control the computer."""
+
+
+@lru_cache(maxsize=1)
+def load_application_services() -> Any:
+    """Load CoreGraphics + CoreFoundation with typed signatures. Raises off macOS."""
+    ref, u32, i64 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64
+    u32_ptr = ctypes.POINTER(u32)
+    return _bind(
+        ctypes.CDLL(APPLICATION_SERVICES),
+        {
+            "AXIsProcessTrusted": ([], ctypes.c_bool),
+            "CGMainDisplayID": ([], u32),
+            "CGDisplayBounds": ([u32], CGRect),
+            "CGGetActiveDisplayList": ([u32, u32_ptr, u32_ptr], ctypes.c_int32),
+            "CGEventCreate": ([ref], ref),
+            "CGEventGetLocation": ([ref], CGPoint),
+            "CGEventCreateMouseEvent": ([ref, u32, CGPoint, u32], ref),
+            "CGEventSetIntegerValueField": ([ref, u32, i64], None),
+            "CGEventGetIntegerValueField": ([ref, u32], i64),
+            "CGEventPost": ([u32, ref], None),
+            "CGEventTapCreate": (
+                [u32, u32, u32, ctypes.c_uint64, CGEventTapCallBack, ref],
+                ref,
+            ),
+            "CGEventTapEnable": ([ref, ctypes.c_bool], None),
+            "CFMachPortCreateRunLoopSource": ([ref, ref, ctypes.c_long], ref),
+            "CFMachPortInvalidate": ([ref], None),
+            "CFRunLoopGetCurrent": ([], ref),
+            "CFRunLoopAddSource": ([ref, ref, ref], None),
+            "CFRunLoopRunInMode": ([ref, ctypes.c_double, ctypes.c_bool], ctypes.c_int32),
+            "CFRelease": ([ref], None),
+        },
+    )
+
+
+def detect_macos_screen_geometry() -> ScreenGeometry:
+    """Union of all active displays, in global points (origin: main display's top left)."""
+    lib = load_application_services()
+    ids = (ctypes.c_uint32 * MAX_DISPLAYS)()
+    count = ctypes.c_uint32()
+    if lib.CGGetActiveDisplayList(MAX_DISPLAYS, ids, ctypes.byref(count)) == 0 and count.value:
+        displays = list(ids[: count.value])
+    else:
+        displays = [lib.CGMainDisplayID()]
+    rects = [lib.CGDisplayBounds(display) for display in displays]
+    left = min(rect.x for rect in rects)
+    top = min(rect.y for rect in rects)
+    right = max(rect.x + rect.width for rect in rects)
+    bottom = max(rect.y + rect.height for rect in rects)
+    if right <= left or bottom <= top:
+        raise RuntimeError("macOS không trả về kích thước màn hình")
+    return ScreenGeometry(
+        x=int(round(left)),
+        y=int(round(top)),
+        width=int(round(right - left)),
+        height=int(round(bottom - top)),
+    )
+
+
+def macos_cursor_position() -> tuple[float, float]:
+    lib = load_application_services()
+    event = lib.CGEventCreate(None)
+    if not event:
+        raise RuntimeError("macOS không cho đọc vị trí chuột lúc này")
+    try:
+        point = lib.CGEventGetLocation(event)
+        return float(point.x), float(point.y)
+    finally:
+        lib.CFRelease(event)
+
+
+class MacOSBackend(MouseBackend):
+    """Native macOS pointer control through CoreGraphics events."""
+
+    name = "macos"
+    description = "macOS Native (CoreGraphics)"
+    preferred_hz = 90
+
+    def __init__(self, screen: ScreenGeometry) -> None:
+        super().__init__(screen)
+        self._lib = load_application_services()
+        # Without this permission macOS silently drops every posted event.
+        if not self._lib.AXIsProcessTrusted():
+            raise AccessibilityPermissionError(MACOS_PERMISSION_MESSAGE)
+        self._button_down = False
+        self._click_state = 0
+        self._last_down_at = -math.inf
+        self._last_down_pos = (0.0, 0.0)
+        self.sync_position()
+
+    def get_cursor_position(self) -> tuple[float, float]:
+        return macos_cursor_position()
+
+    def _post(self, kind: int, pos: tuple[float, float], click_state: int = 0) -> None:
+        event = self._lib.CGEventCreateMouseEvent(None, kind, CGPoint(*pos), kCGMouseButtonLeft)
+        if not event:
+            raise RuntimeError("macOS không tạo được sự kiện chuột.")
+        try:
+            if click_state:
+                self._lib.CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_state)
+            self._lib.CGEventPost(kCGHIDEventTap, event)
+        finally:
+            self._lib.CFRelease(event)
+
+    def move_to(self, x: float, y: float) -> None:
+        with self._lock:
+            pos = self._screen.clamp(x, y)
+            self._post(kCGEventMouseMoved, pos)
+            self._last_pos = pos
+
+    def left_down(self) -> None:
+        with self._lock:
+            # Apps recognise a double click by this counter, not by timing the events.
+            now = time.monotonic()
+            repeated = (
+                now - self._last_down_at <= DOUBLE_CLICK_SEC
+                and math.dist(self._last_pos, self._last_down_pos) <= DOUBLE_CLICK_DISTANCE
+            )
+            self._click_state = self._click_state + 1 if repeated else 1
+            self._last_down_at = now
+            self._last_down_pos = self._last_pos
+            self._post(kCGEventLeftMouseDown, self._last_pos, self._click_state)
+            self._button_down = True
+
+    def left_up(self) -> None:
+        with self._lock:
+            self._post(kCGEventLeftMouseUp, self._last_pos, max(1, self._click_state))
+            self._button_down = False
+
+    def close(self) -> None:
+        if self._button_down:
+            try:
+                self.left_up()
+            except RuntimeError:
+                pass
+
+
+# ----------------------------------------------------------------------
+# Platform selection
+# ----------------------------------------------------------------------
+def get_cursor_position(platform: str | None = None) -> tuple[float, float] | None:
+    """Live pointer position on Windows/macOS, or None when the OS cannot tell."""
+    platform = platform or sys.platform
+    try:
+        if platform == "win32":
+            return win32_cursor_position()
+        if platform == "darwin":
+            return macos_cursor_position()
+    except Exception:
+        pass
+    return None
+
+
+def available_backends_for_platform(platform: str | None = None) -> list[dict[str, str]]:
+    """Backend choices worth showing to a user of the given (default: current) OS."""
+    platform = platform or sys.platform
+    if platform == "win32":
+        native = [("win32", Win32Backend.description)]
+    elif platform == "darwin":
+        native = [("macos", MacOSBackend.description)]
+    else:
+        native = [("uinput", "uinput tuyệt đối"), ("ydotool", "ydotool")]
+    choices = [("auto", "Tự động"), *native, ("simulation", "Mô phỏng")]
+    return [{"value": value, "label": label} for value, label in choices]
+
+
 def create_backend(
     preference: BackendPreference,
     screen: ScreenGeometry,
     simulation_override: bool = False,
+    platform: str | None = None,
 ) -> tuple[MouseBackend, str | None]:
-    """Instantiate the best available MouseBackend.
+    """Instantiate the best available MouseBackend for the current OS.
 
     Returns:
         (backend_instance, warning_message_or_None)
@@ -318,26 +757,42 @@ def create_backend(
     if simulation_override or preference == BackendPreference.SIMULATION:
         return SimulationBackend(screen), None
 
+    # Listed in the order AUTO tries them.
+    platform = platform or sys.platform
+    if platform == "win32":
+        os_name = "Windows"
+        candidates = {BackendPreference.WIN32: Win32Backend}
+    elif platform == "darwin":
+        os_name = "macOS"
+        candidates = {BackendPreference.MACOS: MacOSBackend}
+    else:
+        os_name = "Linux"
+        candidates = {
+            BackendPreference.UINPUT: UInputAbsBackend,
+            BackendPreference.YDOTOOL: YdotoolBackend,
+        }
+
+    if preference != BackendPreference.AUTO:
+        if preference not in candidates:
+            return SimulationBackend(screen), (
+                f"Backend {preference.value} không dùng được trên {os_name}; "
+                "đã chuyển sang Mô phỏng. Hãy chọn “Tự động”."
+            )
+        candidates = {preference: candidates[preference]}
+
     errors: list[str] = []
-
-    if preference in (BackendPreference.AUTO, BackendPreference.UINPUT):
+    for kind, backend_class in candidates.items():
         try:
-            return UInputAbsBackend(screen), None
+            return backend_class(screen), None
+        except AccessibilityPermissionError as exc:
+            return SimulationBackend(screen), (
+                f"{exc}, rồi mở lại ứng dụng. Đang dùng chế độ Mô phỏng."
+            )
         except Exception as exc:
-            errors.append(f"uinput: {exc}")
-            if preference == BackendPreference.UINPUT:
-                return SimulationBackend(screen), f"Không thể mở uinput ({exc}); đã chuyển sang Mô phỏng."
+            errors.append(f"{kind.value}: {exc}")
 
-    if preference in (BackendPreference.AUTO, BackendPreference.YDOTOOL):
-        try:
-            return YdotoolBackend(screen), None
-        except Exception as exc:
-            errors.append(f"ydotool: {exc}")
-            if preference == BackendPreference.YDOTOOL:
-                return SimulationBackend(screen), f"Không thể dùng ydotool ({exc}); đã chuyển sang Mô phỏng."
-
-    detail = "; ".join(errors) if errors else "Không có backend khả dụng"
     return (
         SimulationBackend(screen),
-        f"Không thể kết nối thiết bị input thật ({detail}). Đang dùng chế độ Mô phỏng.",
+        f"Không thể kết nối thiết bị input thật ({'; '.join(errors)}). "
+        "Đang dùng chế độ Mô phỏng.",
     )

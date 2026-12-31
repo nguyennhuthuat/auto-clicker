@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 
 from ..controller import AutoClickerController
@@ -27,8 +28,34 @@ APP_MODE_BROWSERS = (
 )
 
 
+# Without a console there is no Ctrl+C, so the app quits by itself once its page is closed.
+BROWSER_CONNECT_SEC = 120.0
+BROWSER_GONE_SEC = 20.0
+
+
+def _webview2_installed() -> bool:
+    """Whether Windows has the Edge WebView2 runtime (documented registry check)."""
+    import winreg
+
+    client = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    for root, prefix in (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node"),
+        (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE"),
+        (winreg.HKEY_CURRENT_USER, "SOFTWARE"),
+    ):
+        try:
+            with winreg.OpenKey(root, f"{prefix}\\{client}") as key:
+                if winreg.QueryValueEx(key, "pv")[0] not in ("", "0.0.0.0"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def _run_pywebview(url: str) -> bool:
     """Host the UI in pywebview. Returns False if no window could be shown."""
+    if sys.platform == "win32" and not _webview2_installed():
+        return False  # pywebview would fall back to Internet Explorer, which cannot run the UI
     try:
         import webview
     except ImportError:
@@ -146,7 +173,16 @@ def _wait_for_exit_signal() -> None:
     done = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: done.set())
-    done.wait()
+    while not done.wait(0.5):  # an endless wait would ignore Ctrl+C on Windows
+        pass
+
+
+def _wait_for_page_closed(controller: AutoClickerController) -> None:
+    deadline = time.monotonic() + BROWSER_CONNECT_SEC
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        if controller.has_subscribers():
+            deadline = time.monotonic() + BROWSER_GONE_SEC
 
 
 def launch_webui(prefer_browser: bool = False, port: int = 0, headless: bool = False) -> int:
@@ -170,6 +206,9 @@ def launch_webui(prefer_browser: bool = False, port: int = 0, headless: bool = F
             return 0
 
         _open_in_browser(server.url)
+        if getattr(sys, "frozen", False):
+            _wait_for_page_closed(controller)
+            return 0
         print(f"Auto-Clicker đang chạy tại {server.url} (nhấn Ctrl+C để thoát)", flush=True)
         _wait_for_exit_signal()
         return 0

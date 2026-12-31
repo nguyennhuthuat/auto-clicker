@@ -36,6 +36,8 @@ class BackendPreference(str, Enum):
     """Preferred OS mouse input backend."""
 
     AUTO = "auto"
+    WIN32 = "win32"
+    MACOS = "macos"
     UINPUT = "uinput"
     YDOTOOL = "ydotool"
     SIMULATION = "simulation"

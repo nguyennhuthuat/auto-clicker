@@ -92,7 +92,7 @@ def run_overlay(args: argparse.Namespace) -> int:
         provider = Gtk.CssProvider()
         provider.load_from_string(APP_CSS)
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
         )
         overlay = ScreenPickerOverlay(
             parent=None,

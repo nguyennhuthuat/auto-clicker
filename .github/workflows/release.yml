@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag để phát hành, ví dụ v2.0.0 (tự tạo nếu chưa có)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+env:
+  PYTHONUTF8: "1"
+  AC_VERSION: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install "pywebview>=5.0" "pyinstaller>=6.0" pyyaml
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+      - name: Build
+        run: pyinstaller --clean --noconfirm packaging/auto_clicker.spec
+      - name: Check that the executable starts
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path dist/AutoClicker-Windows.exe
+          Start-Process $exe -ArgumentList "--no-window", "--port", "8765"
+          $page = $null
+          for ($i = 0; $i -lt 30 -and -not $page; $i++) {
+            Start-Sleep 2
+            try { $page = Invoke-WebRequest http://127.0.0.1:8765/ } catch { Write-Host "Waiting..." }
+          }
+          if ($page.Content -notmatch "Auto-Clicker") { throw "The UI was not served" }
+          $picker = Start-Process $exe -ArgumentList "--internal-picker", "--mode", "region" -PassThru
+          Start-Sleep 10
+          if ($picker.HasExited) { throw "The screen picker exited with code $($picker.ExitCode)" }
+          Stop-Process -Name AutoClicker-Windows -Force
+          Copy-Item $exe AutoClicker-Windows.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: AutoClicker-Windows.exe
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install "pywebview>=5.0" "pyinstaller>=6.0" pyyaml
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+      - name: Build
+        run: pyinstaller --clean --noconfirm packaging/auto_clicker.spec
+      - name: Check that the app starts
+        run: |
+          dist/AutoClicker.app/Contents/MacOS/AutoClicker --no-window --port 8765 &
+          app=$!
+          curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-connrefused \
+            --output page.html http://127.0.0.1:8765/
+          grep -q "Auto-Clicker" page.html
+          kill "$app"
+      - name: Archive
+        run: ditto -c -k --sequesterRsrc --keepParent dist/AutoClicker.app AutoClicker-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: AutoClicker-macOS.zip
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install pyyaml
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+      - name: Build
+        run: |
+          bash packaging/build_deb.sh
+          cp dist/auto-clicker_*_all.deb AutoClicker-Linux-Ubuntu.deb
+      - name: Check that the package installs and starts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./AutoClicker-Linux-Ubuntu.deb
+          auto-clicker --no-window --port 8765 &
+          app=$!
+          curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-connrefused \
+            --output page.html http://127.0.0.1:8765/
+          grep -q "Auto-Clicker" page.html
+          kill "$app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: AutoClicker-Linux-Ubuntu.deb
+          if-no-files-found: error
+
+  release:
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Checksums
+        working-directory: release
+        run: |
+          sha256sum AutoClicker-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          name: Auto-Clicker ${{ inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            release/AutoClicker-Windows.exe
+            release/AutoClicker-macOS.zip
+            release/AutoClicker-Linux-Ubuntu.deb
+            release/SHA256SUMS.txt
+          body: |
+            ## Tải về
+
+            | Máy của bạn | File cần tải |
+            | --- | --- |
+            | **Windows 10/11** | `AutoClicker-Windows.exe` |
+            | **macOS** (chip Apple M1 trở lên) | `AutoClicker-macOS.zip` |
+            | **Ubuntu 24.04 trở lên** | `AutoClicker-Linux-Ubuntu.deb` |
+
+            ### Windows
+            1. Tải `AutoClicker-Windows.exe` rồi nhấp đúp để chạy. Không cần cài đặt gì thêm.
+            2. Nếu hiện bảng xanh **“Windows protected your PC”** (SmartScreen), nhấn **More info** → **Run anyway**. Cảnh báo này xuất hiện vì ứng dụng miễn phí chưa mua chữ ký số.
+
+            ### macOS
+            1. Giải nén, kéo `AutoClicker.app` vào thư mục **Applications** rồi mở.
+            2. Nếu macOS chặn: vào **System Settings → Privacy & Security**, kéo xuống và nhấn **Open Anyway**.
+            3. Bật Auto-Clicker trong **System Settings → Privacy & Security → Accessibility**, rồi mở lại ứng dụng.
+
+            ### Ubuntu
+            ```bash
+            sudo apt install ./AutoClicker-Linux-Ubuntu.deb
+            sudo usermod -aG input $USER   # rồi đăng xuất và đăng nhập lại
+            ```
+
+            **Phím tắt:** `F6` bắt đầu/dừng • `F7` lưu vị trí chuột • `F8` tạm dừng
+
+            Dùng `SHA256SUMS.txt` nếu bạn muốn kiểm tra file tải về có nguyên vẹn không.
