@@ -21,7 +21,11 @@ from typing import Any
 
 from .engine import AutoClickerEngine
 from .hotkeys import GlobalInputMonitor
-from .input_backend import create_backend, detect_screen_geometry_fallback
+from .input_backend import (
+    available_backends_for_platform,
+    create_backend,
+    detect_screen_geometry_fallback,
+)
 from .models import (
     AppConfig,
     BackendPreference,
@@ -302,6 +306,7 @@ class AutoClickerController:
                 on_capture_position=self._hotkey_capture,
                 on_toggle_pause=self._hotkey_pause,
                 on_manual_mouse_move=self._on_failsafe,
+                expected_pos_provider=lambda: self._engine.backend.last_position(),
             )
             self._hotkeys.start()
 
@@ -313,6 +318,11 @@ class AutoClickerController:
         with self._lock:
             self._subscribers.append(q)
         return q
+
+    def has_subscribers(self) -> bool:
+        """Whether any UI is currently connected."""
+        with self._lock:
+            return bool(self._subscribers)
 
     def unsubscribe(self, q: queue.Queue) -> None:
         with self._lock:
@@ -378,6 +388,7 @@ class AutoClickerController:
                     "is_simulation": backend.is_simulation,
                     "warning": self._backend_warning,
                 },
+                "available_backends": available_backends_for_platform(),
                 "hotkeys": {
                     "available": hotkeys is not None and hotkeys.available,
                     "status_message": (
@@ -653,6 +664,7 @@ class AutoClickerController:
             if (failure := self._check_point_edit(index)) is not None:
                 return failure
             point = self._config.saved_points[index]
+            self._engine.backend.sync_position()
             self._engine.run_jump_to_point(
                 point.x, point.y, natural=self._config.movement.natural_curve
             )
@@ -785,6 +797,9 @@ class AutoClickerController:
                 # clicks in arbitrary places the user never asked for.
                 return self._fail("Chưa có vị trí nào. Hãy chọn vị trí cần click trước.")
             self._flush_save()
+            # Paths start where the user left the mouse, and the fail-safe measures
+            # against that spot instead of a stale one.
+            self._engine.backend.sync_position()
             self._engine.start(self._config)
             return self._ok()
 
@@ -807,6 +822,9 @@ class AutoClickerController:
     def test_move(self) -> dict[str, Any]:
         self._settle()
         with self._lock:
+            if self._engine.is_running():
+                return self._fail(BUSY_MESSAGE, "busy")
+            self._engine.backend.sync_position()
             if not self._engine.run_single_move_test(self._config):
                 return self._fail(BUSY_MESSAGE, "busy")
             return self._ok()
@@ -818,6 +836,9 @@ class AutoClickerController:
             # the test button itself. Ignore that echo or it would retrigger forever.
             if time.monotonic() < self._test_click_blocked_until:
                 return self._fail("Vừa thử click xong.", "busy", toast=False)
+            if self._engine.is_running():
+                return self._fail(BUSY_MESSAGE, "busy", toast=False)
+            self._engine.backend.sync_position()
             self._test_click_active = True
             if not self._engine.run_single_click_test(self._config):
                 return self._fail(BUSY_MESSAGE, "busy", toast=False)

@@ -21,12 +21,18 @@ DRIVER = Path(__file__).with_name("webkit_driver.py")
 SKIP = 77
 
 
+def require_linux_display() -> None:
+    if not sys.platform.startswith("linux"):
+        raise unittest.SkipTest("These tests drive the Linux (GTK) windows")
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        raise unittest.SkipTest("No display available")
+
+
 class TestWebUIRender(unittest.TestCase):
     maxDiff = None
 
     def drive(self, width: int, height: int) -> dict:
-        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-            self.skipTest("No display available for WebKit smoke tests")
+        require_linux_display()
         proc = subprocess.run(
             [sys.executable, str(DRIVER), str(width), str(height)],
             env={**os.environ, "PYTHONPATH": str(ROOT)},
@@ -48,6 +54,8 @@ class TestWebUIRender(unittest.TestCase):
         self.assertEqual(report["missingColors"], [])
         self.assertEqual(report["pillHeight"], report["pillHeightIdle"])
         self.assertEqual(len(set(report["logRowHeights"])), 1, report["logRowHeights"])
+        self.assertEqual(report["backendChoices"], ["auto", "uinput", "ydotool", "simulation"])
+        self.assertEqual(report["foreignBackend"], ["win32", True])
         self.assertEqual(report["initialStatus"], "Chạy thử")
         self.assertTrue(report["guideVisible"])
         self.assertAlmostEqual(report["added"]["x"], 640, delta=4)
@@ -91,8 +99,7 @@ sys.exit(launcher.launch_webui())
 
 class TestLaunch(unittest.TestCase):
     def setUp(self) -> None:
-        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-            self.skipTest("No display available")
+        require_linux_display()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         config = Path(tmp.name) / "auto-clicker" / "config.json"

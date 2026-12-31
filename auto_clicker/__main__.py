@@ -38,7 +38,25 @@ def run_legacy_gtk() -> int:
     return AutoClickerApp().run(sys.argv[:1])
 
 
+def run_internal_picker(argv: list[str]) -> int:
+    """Act as the screen overlay helper (see ``picker._overlay_command``)."""
+    if sys.platform in ("win32", "darwin"):
+        from .picker_tk import main as picker_main
+    else:
+        from .ui.overlay_cli import main as picker_main
+    return picker_main(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--internal-picker"]:
+        return run_internal_picker(argv[1:])
+
+    if sys.platform == "win32":
+        from .input_backend import enable_windows_dpi_awareness
+
+        enable_windows_dpi_awareness()
+
     args = build_parser().parse_args(argv)
     if args.gtk:
         return run_legacy_gtk()

@@ -4,16 +4,43 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import time
 from pathlib import Path
 
 from .models import AppConfig
 
 
-def default_config_path() -> Path:
-    """Return standard XDG config file path for Auto-Clicker."""
+def default_config_path(platform: str | None = None) -> Path:
+    """Return the per-user config file path for the given (default: current) OS.
+
+    ``XDG_CONFIG_HOME`` wins everywhere, so it can isolate the app on any OS.
+    """
+    platform = platform or sys.platform
     xdg_config = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg_config) if xdg_config else (Path.home() / ".config")
-    return base / "auto-clicker" / "config.json"
+    if xdg_config:
+        return Path(xdg_config) / "auto-clicker" / "config.json"
+    if platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        return base / "AutoClicker" / "config.json"
+    if platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "AutoClicker" / "config.json"
+    return Path.home() / ".config" / "auto-clicker" / "config.json"
+
+
+def _replace_file(source: Path, target: Path) -> None:
+    """Rename over ``target``, retrying while Windows reports it as in use.
+
+    A reader or virus scanner holding the file open makes the rename fail there.
+    """
+    for _ in range(10):
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            time.sleep(0.02)
+    source.replace(target)
 
 
 def save_config(config: AppConfig, path: Path | str | None = None) -> Path:
@@ -23,7 +50,7 @@ def save_config(config: AppConfig, path: Path | str | None = None) -> Path:
     tmp_path = target.with_suffix(target.suffix + ".tmp")
     payload = json.dumps(config.to_dict(), indent=2, ensure_ascii=False)
     tmp_path.write_text(payload, encoding="utf-8")
-    tmp_path.replace(target)
+    _replace_file(tmp_path, target)
     return target
 
 

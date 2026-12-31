@@ -7,12 +7,15 @@ import tempfile
 import time
 import unittest
 
-import cairo
-import gi
+try:
+    import cairo
+    import gi
 
-gi.require_version("Gtk", "4.0")
-gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, Gtk
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gio, GLib, Gtk
+except (ImportError, ValueError) as exc:  # e.g. on Windows and macOS
+    raise unittest.SkipTest(f"GTK4 + Libadwaita not available: {exc}") from None
 
 from auto_clicker.models import (
     AppConfig,
@@ -37,6 +40,8 @@ class TestUISmoke(unittest.TestCase):
     def setUpClass(cls) -> None:
         if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
             raise unittest.SkipTest("No display available for GTK4 UI smoke tests")
+        if not Gtk.init_check():
+            raise unittest.SkipTest("GTK4 cannot open the display")
         Adw.init()
 
     def test_css_parses_cleanly_without_errors(self) -> None:
